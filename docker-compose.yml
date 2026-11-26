@@ -1,0 +1,38 @@
+services:
+  users-api:
+    build: ./users-api
+    container_name: users-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - users_data:/app/data
+
+  auth-api:
+    build: ./auth-api
+    container_name: auth-api
+    ports:
+      - "8001:8001"
+    volumes:
+      - auth_data:/app/data
+
+  orders-api:
+    build: ./orders-api
+    container_name: orders-api
+    ports:
+      - "8002:8002"
+    volumes:
+      - orders_data:/app/data
+
+  products-api:
+    build: ./products-api
+    container_name: products-api
+    ports:
+      - "8003:8003"
+    volumes:
+      - products_data:/app/data
+
+volumes:
+  users_data:
+  auth_data:
+  orders_data:
+  products_data:
