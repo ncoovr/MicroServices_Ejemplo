@@ -3,85 +3,140 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
-	"time"
+	"strings"
 
+	_ "github.com/lib/pq"
 	_ "modernc.org/sqlite"
 )
 
 type Order struct {
-	ID        int    `json:"id"`
-	Item      string `json:"item"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
+	ID           int64   `json:"id"`
+	CustomerName string  `json:"customer_name"`
+	Item         string  `json:"item"`
+	Quantity     int     `json:"quantity"`
+	Total        float64 `json:"total"`
+	Status       string  `json:"status"`
 }
 
-var db *sql.DB
+var (
+	db       *sql.DB
+	dbEngine string
+	dbPath   string
+	dbName   string
+)
 
-func main() {
-	os.MkdirAll("/app/data", os.ModePerm)
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func initDB() {
 	var err error
-	db, err = sql.Open("sqlite", "/app/data/orders.db")
-	if err != nil {
-		log.Fatal(err)
+	if dbEngine == "postgres" {
+		host := getEnv("DB_HOST", "localhost")
+		port := getEnv("DB_PORT", "5432")
+		user := getEnv("DB_USER", "postgres")
+		pass := getEnv("DB_PASSWORD", "")
+		dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=require",
+			host, port, user, pass, dbName)
+		db, err = sql.Open("postgres", dsn)
+	} else {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+			log.Fatalf("error creating data dir: %v", err)
+		}
+		db, err = sql.Open("sqlite", dbPath)
 	}
-	defer db.Close()
-
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS orders (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			item TEXT NOT NULL,
-			status TEXT NOT NULL,
-			created_at TEXT NOT NULL
-		)
-	`)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("error opening db: %v", err)
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /orders", createOrder)
-	mux.HandleFunc("GET /orders", listOrders)
-	mux.HandleFunc("GET /orders/{id}", getOrder)
-	mux.HandleFunc("PUT /orders/{id}", updateOrderStatus)
-	mux.HandleFunc("DELETE /orders/{id}", deleteOrder)
+	idCol := "INTEGER PRIMARY KEY AUTOINCREMENT"
+	if dbEngine == "postgres" {
+		idCol = "SERIAL PRIMARY KEY"
+	}
 
-	log.Println("Orders API escuchando en :8002")
-	log.Fatal(http.ListenAndServe(":8002", mux))
+	query := fmt.Sprintf(`
+	CREATE TABLE IF NOT EXISTS orders (
+		id %s,
+		customer_name TEXT NOT NULL,
+		item TEXT NOT NULL,
+		quantity INTEGER NOT NULL,
+		total DOUBLE PRECISION NOT NULL,
+		status TEXT NOT NULL DEFAULT 'pending'
+	);`, idCol)
+
+	if _, err := db.Exec(query); err != nil {
+		log.Fatalf("error creating table: %v", err)
+	}
 }
 
-func writeJSON(w http.ResponseWriter, code int, data any) {
+func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(data)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
 }
 
-func createOrder(w http.ResponseWriter, r *http.Request) {
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	database := dbPath
+	if dbEngine == "postgres" {
+		database = dbName
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":    "ok",
+		"service":   "orders-api",
+		"db_engine": dbEngine,
+		"database":  database,
+	})
+}
+
+func createOrderHandler(w http.ResponseWriter, r *http.Request) {
 	var o Order
 	if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON inválido"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if o.CustomerName == "" || o.Item == "" || o.Quantity <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "customer_name, item, and quantity > 0 are required"})
 		return
 	}
 	if o.Status == "" {
 		o.Status = "pending"
 	}
-	o.CreatedAt = time.Now().Format(time.RFC3339)
 
-	res, err := db.Exec("INSERT INTO orders (item, status, created_at) VALUES (?, ?, ?)", o.Item, o.Status, o.CreatedAt)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+	if dbEngine == "postgres" {
+		err := db.QueryRow(
+			"INSERT INTO orders (customer_name, item, quantity, total, status) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+			o.CustomerName, o.Item, o.Quantity, o.Total, o.Status,
+		).Scan(&o.ID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
+		res, err := db.Exec(
+			"INSERT INTO orders (customer_name, item, quantity, total, status) VALUES (?, ?, ?, ?, ?)",
+			o.CustomerName, o.Item, o.Quantity, o.Total, o.Status,
+		)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		o.ID, _ = res.LastInsertId()
 	}
-	id, _ := res.LastInsertId()
-	o.ID = int(id)
+
 	writeJSON(w, http.StatusCreated, o)
 }
 
-func listOrders(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.Query("SELECT id, item, status, created_at FROM orders")
+func listOrdersHandler(w http.ResponseWriter, r *http.Request) {
+	rows, err := db.Query("SELECT id, customer_name, item, quantity, total, status FROM orders ORDER BY id")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -91,48 +146,117 @@ func listOrders(w http.ResponseWriter, r *http.Request) {
 	orders := []Order{}
 	for rows.Next() {
 		var o Order
-		rows.Scan(&o.ID, &o.Item, &o.Status, &o.CreatedAt)
+		if err := rows.Scan(&o.ID, &o.CustomerName, &o.Item, &o.Quantity, &o.Total, &o.Status); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		orders = append(orders, o)
 	}
 	writeJSON(w, http.StatusOK, orders)
 }
 
-func getOrder(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(r.PathValue("id"))
+func getOrderHandler(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+
+	q := "SELECT id, customer_name, item, quantity, total, status FROM orders WHERE id = ?"
+	if dbEngine == "postgres" {
+		q = "SELECT id, customer_name, item, quantity, total, status FROM orders WHERE id = $1"
+	}
+
 	var o Order
-	err := db.QueryRow("SELECT id, item, status, created_at FROM orders WHERE id = ?", id).Scan(&o.ID, &o.Item, &o.Status, &o.CreatedAt)
+	err = db.QueryRow(q, id).Scan(&o.ID, &o.CustomerName, &o.Item, &o.Quantity, &o.Total, &o.Status)
 	if err == sql.ErrNoRows {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Pedido no encontrado"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "order not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, o)
 }
 
-func updateOrderStatus(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(r.PathValue("id"))
-	var body struct {
-		Status string `json:"status"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON inválido"})
+func updateOrderHandler(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return
 	}
-	res, _ := db.Exec("UPDATE orders SET status = ? WHERE id = ?", body.Status, id)
+
+	var o Order
+	if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if o.Status == "" {
+		o.Status = "pending"
+	}
+
+	q := "UPDATE orders SET customer_name = ?, item = ?, quantity = ?, total = ?, status = ? WHERE id = ?"
+	if dbEngine == "postgres" {
+		q = "UPDATE orders SET customer_name = $1, item = $2, quantity = $3, total = $4, status = $5 WHERE id = $6"
+	}
+
+	res, err := db.Exec(q, o.CustomerName, o.Item, o.Quantity, o.Total, o.Status, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Pedido no encontrado"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "order not found"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": body.Status})
+	o.ID = id
+	writeJSON(w, http.StatusOK, o)
 }
 
-func deleteOrder(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(r.PathValue("id"))
-	res, _ := db.Exec("DELETE FROM orders WHERE id = ?", id)
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Pedido no encontrado"})
+func deleteOrderHandler(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"message": "Pedido eliminado"})
+
+	q := "DELETE FROM orders WHERE id = ?"
+	if dbEngine == "postgres" {
+		q = "DELETE FROM orders WHERE id = $1"
+	}
+
+	res, err := db.Exec(q, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "order not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func main() {
+	dbEngine = strings.ToLower(getEnv("DB_ENGINE", "sqlite"))
+	dbPath = getEnv("DB_PATH", "/data/orders.db")
+	dbName = getEnv("DB_NAME", "orders_db")
+	port := getEnv("PORT", "8002")
+
+	initDB()
+	defer db.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", healthHandler)
+	mux.HandleFunc("POST /orders", createOrderHandler)
+	mux.HandleFunc("GET /orders", listOrdersHandler)
+	mux.HandleFunc("GET /orders/{id}", getOrderHandler)
+	mux.HandleFunc("PUT /orders/{id}", updateOrderHandler)
+	mux.HandleFunc("DELETE /orders/{id}", deleteOrderHandler)
+
+	log.Printf("orders-api listening on :%s (engine: %s)", port, dbEngine)
+	log.Fatal(http.ListenAndServe(":"+port, mux))
 }

@@ -1,8 +1,10 @@
-FROM node:20-slim
+FROM node:22-slim
 WORKDIR /app
 COPY package.json .
-RUN npm install
+RUN npm install --omit=dev
 COPY index.js .
-RUN mkdir -p /app/data
+RUN mkdir -p /data
+ENV PORT=8003
+ENV DB_PATH=/data/products.db
 EXPOSE 8003
-CMD ["npm", "start"]
+CMD ["node", "--experimental-sqlite", "index.js"]
